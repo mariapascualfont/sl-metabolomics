@@ -1,5 +1,5 @@
 ---
-title: "Metabolomics Analysis: Data Pre-Processing and PCA"
+title: "Metabolomics Analysis: Pre-Processing, PCA, Data Partition and Univariate Analysis"
 author:
   - "Member 1: Sergi Boluda Baldellou"
   - "Member 2: Mireia Fábregas Salazar"
@@ -71,7 +71,7 @@ knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
                       fig.align = "center")
 ```
 
-This report documents the pre-processing, normality assessment and principal component analysis (PCA) of the metabolomics dataset from article 41598_2018_29592, comparing male and female samples.
+This report documents the pre-processing, normality assessment, principal component analysis (PCA), data partition (hold-out and k-fold) and univariate hypothesis testing of the metabolomics dataset from article 41598_2018_29592, comparing male and female samples.
 
 ---
 
@@ -363,4 +363,243 @@ save_plot(resid_file, {
                 main = "Residuals (5 PCs)")
 })
 knitr::include_graphics(resid_file)
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+---
+
+# 3. Data Partition
+
+From this point on we work in a supervised setting (predicting sex). To obtain an honest estimate of the performance, the data is split into a **training set**, used for every decision (statistics, model optimisation and feature selection), and an **external validation (hold-out) set**, which is not touched until the final model is trained. Inside the training set a **k-fold** partition is prepared for internal validation.
+
+## 3.1 Hold-out Split Matched by Sex
+
+The split is stratified by sex: the same proportion of females and males is sampled for training, so both sets keep the class balance of the full dataset. The random seed is fixed so that the partition is reproducible.
+
+```{r holdout}
+set.seed(2026)
+train_frac <- 0.70
+
+# Stratified sampling: draw the same fraction of samples inside each sex
+idx_by_sex <- split(seq_len(nrow(Xlog)), sex)
+train_idx  <- sort(unlist(lapply(idx_by_sex, function(i) {
+  i[sample.int(length(i), size = round(train_frac * length(i)))]
+})))
+test_idx   <- setdiff(seq_len(nrow(Xlog)), train_idx)
+
+# Sanity checks: no overlap and every sample is assigned
+stopifnot(length(intersect(train_idx, test_idx)) == 0,
+          length(train_idx) + length(test_idx) == nrow(Xlog))
+
+set_vec <- ifelse(seq_len(nrow(Xlog)) %in% train_idx, "train", "external validation")
+table(Set = set_vec, Sex = sex)
+round(100 * prop.table(table(Set = set_vec, Sex = sex), margin = 1), 1)
+```
+
+```{r holdout-objects}
+# Training and external validation matrices (log10 scale)
+X_train <- Xlog[train_idx, ];  y_train <- droplevels(sex[train_idx])
+X_test  <- Xlog[test_idx, ];   y_test  <- droplevels(sex[test_idx])
+
+# Raw (zero-corrected) training data, only needed for the fold changes
+Xraw_train <- X_fix[train_idx, ]
+
+## Save the partition
+saveRDS(list(train_idx = train_idx, test_idx = test_idx,
+             train_frac = train_frac, seed = 2026),
+        file.path(res_dir, "holdout_split.rds"))
+write.csv(data.frame(sample = rownames(Xlog), sex = sex, set = set_vec),
+          file.path(res_dir, "holdout_split.csv"), row.names = FALSE)
+```
+
+The log10 transformation has no parameters learned from the data, so it can be applied to the whole matrix without information leaking from the validation set. Any step that **does** learn from the data (centering, scaling, univariate tests, feature selection, model fitting) must be computed on the training set only, and the validation samples are then transformed with the training parameters.
+
+## 3.2 Stratified k-fold in the Training Set
+
+The internal validation will be used later to choose the number of latent variables and the optimal set of features. Each fold keeps the sex proportion of the training set.
+
+```{r kfold}
+set.seed(2026)
+k <- 5
+
+# Stratified fold assignment: inside each sex, shuffle and deal samples to folds
+fold_id <- integer(nrow(X_train))
+for (lv in levels(y_train)) {
+  i <- which(y_train == lv)
+  fold_id[i] <- sample(rep_len(seq_len(k), length(i)))
+}
+names(fold_id) <- rownames(X_train)
+
+table(Fold = fold_id, Sex = y_train)
+
+saveRDS(fold_id, file.path(res_dir, "kfold_assignment.rds"))
+write.csv(data.frame(sample = names(fold_id), sex = y_train, fold = fold_id),
+          file.path(res_dir, "kfold_assignment.csv"), row.names = FALSE)
+```
+
+---
+
+# 4. Univariate Hypothesis Testing (Training Set Only)
+
+Every metabolite is compared between sexes using **only the training samples**. The log10 data is used, since the transformation brings more metabolites closer to a Gaussian distribution (section 1.5). For each metabolite we compute:
+
+* the **AUROC** (figure of merit of a single metabolite used as a classifier, with Male as the positive class),
+* a **Welch t-test** (parametric, on log10 data) and a **Wilcoxon rank-sum test** (non-parametric, appropriate because most metabolites still fail the Shapiro-Wilk test),
+* the **fold change** (median Male / median Female on the raw scale, as in the paper),
+* p-values corrected for **multiple testing**.
+
+## 4.1 AUROC, Tests and Fold Change
+
+The AUROC of a single variable equals the Mann-Whitney statistic divided by the number of male-female pairs, so it can be computed directly from the ranks (ties count 0.5). An AUROC of 0.5 means no discrimination; values above 0.5 mean higher in males and below 0.5 higher in females, so we also keep the distance from chance, `AUC_abs = max(AUC, 1 - AUC)`.
+
+```{r univariate}
+pos     <- "Male"
+is_pos  <- y_train == pos
+n1 <- sum(is_pos);  n0 <- sum(!is_pos)
+
+# AUROC from the ranks (Mann-Whitney U / (n1 * n0))
+auc_rank <- function(x) {
+  r <- rank(x)
+  (sum(r[is_pos]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+auc       <- apply(X_train, 2, auc_rank)
+p_welch   <- apply(X_train, 2, function(x) t.test(x[is_pos], x[!is_pos])$p.value)
+p_wilcox  <- apply(X_train, 2, function(x) wilcox.test(x[is_pos], x[!is_pos],
+                                                       exact = FALSE)$p.value)
+
+# Fold change on the raw scale (median Male / median Female)
+med_m <- apply(Xraw_train[is_pos, ],  2, median)
+med_f <- apply(Xraw_train[!is_pos, ], 2, median)
+fc    <- med_m / med_f
+```
+
+## 4.2 Multiple Testing Correction
+
+With 414 metabolites tested, about 5% (≈ 20) would be significant at p < 0.05 just by chance. We control the **false discovery rate** with Benjamini-Hochberg (BH, the main correction) and show the more conservative **Bonferroni** correction (family-wise error rate) for comparison.
+
+```{r multitest}
+uni <- data.frame(
+  metabolite   = colnames(X_train),
+  AUC          = auc,
+  AUC_abs      = pmax(auc, 1 - auc),
+  log2FC       = log2(fc),
+  p_welch      = p_welch,
+  p_wilcox     = p_wilcox,
+  padj_welch   = p.adjust(p_welch,  method = "BH"),
+  padj_wilcox  = p.adjust(p_wilcox, method = "BH"),
+  bonf_welch   = p.adjust(p_welch,  method = "bonferroni"),
+  bonf_wilcox  = p.adjust(p_wilcox, method = "bonferroni"),
+  row.names    = NULL
+)
+uni <- uni[order(uni$p_wilcox), ]
+
+alpha <- 0.05
+sig_summary <- data.frame(
+  test = c("Welch t-test", "Wilcoxon"),
+  raw_p_below_0.05 = c(sum(uni$p_welch  < alpha), sum(uni$p_wilcox  < alpha)),
+  BH_below_0.05    = c(sum(uni$padj_welch  < alpha), sum(uni$padj_wilcox  < alpha)),
+  Bonferroni_below_0.05 = c(sum(uni$bonf_welch < alpha), sum(uni$bonf_wilcox < alpha))
+)
+sig_summary
+
+write.csv(uni, file.path(res_dir, "univariate_training_results.csv"), row.names = FALSE)
+```
+
+```{r top-table}
+# Top 15 metabolites (ordered by Wilcoxon p-value)
+top_n <- 15
+transform(uni[seq_len(top_n), c("metabolite", "AUC", "log2FC", "p_welch", "p_wilcox",
+                                "padj_welch", "padj_wilcox")],
+          AUC = round(AUC, 3), log2FC = round(log2FC, 2),
+          p_welch = signif(p_welch, 3), p_wilcox = signif(p_wilcox, 3),
+          padj_welch = signif(padj_welch, 3), padj_wilcox = signif(padj_wilcox, 3))
+```
+
+## 4.3 Visualisation
+
+```{r volcano, fig.cap="Volcano plot of the training set: log2 fold change (Male/Female) versus BH-adjusted Wilcoxon p-value. Dashed lines: adjusted p = 0.05 and a fold change of 2 in either direction.", out.width="75%"}
+uni$significant <- uni$padj_wilcox < alpha
+volcano_file <- file.path(img_dir, "univariate_volcano_training.svg")
+p_volcano <- ggplot(uni, aes(x = log2FC, y = -log10(padj_wilcox), colour = significant)) +
+  geom_point(alpha = 0.7) +
+  geom_hline(yintercept = -log10(alpha), linetype = "dashed") +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed") +
+  scale_colour_manual(values = c(`FALSE` = "grey60", `TRUE` = "firebrick"),
+                      labels = c("n.s.", "FDR < 0.05"), name = NULL) +
+  labs(x = "log2 fold change (Male / Female)", y = "-log10 adjusted p-value (BH)") +
+  theme_minimal()
+save_plot(volcano_file, print(p_volcano), width = 8, height = 6)
+knitr::include_graphics(volcano_file)
+```
+
+```{r pval-hist, fig.cap="Distribution of the raw Wilcoxon p-values (left) and of the single-metabolite AUROC (right).", out.width="95%"}
+hist_file <- file.path(img_dir, "univariate_pvalue_and_auc_histograms.svg")
+save_plot(hist_file, {
+  par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+  hist(uni$p_wilcox, breaks = 20, col = "lightblue", border = "white",
+       main = "Wilcoxon p-values", xlab = "p-value")
+  hist(uni$AUC, breaks = 20, col = "lightblue", border = "white",
+       main = "AUROC per metabolite (Male = positive)", xlab = "AUROC")
+  abline(v = 0.5, lty = 2)
+}, width = 12, height = 5)
+knitr::include_graphics(hist_file)
+```
+
+```{r top-boxplots, fig.cap="Log10 intensity by sex of the six metabolites with the smallest Wilcoxon p-value (training set).", out.width="90%"}
+top6 <- as.character(uni$metabolite[1:6])
+box_file <- file.path(img_dir, "univariate_top6_boxplots.svg")
+save_plot(box_file, {
+  par(mfrow = c(2, 3), mar = c(3, 4, 3, 1))
+  for (met in top6) {
+    boxplot(X_train[[met]] ~ y_train, col = c("#f4a6b7", "#9ecae1"),
+            main = met, ylab = "log10 intensity", xlab = "")
+  }
+}, width = 11, height = 7)
+knitr::include_graphics(box_file)
+```
+
+## 4.4 Comparison with the Paper
+
+The paper reports its own p-values using **all** the samples, whereas ours use the training set only (about 70% of the samples), so some differences are expected. The comparison is only a consistency check: the hold-out samples are not used to select anything.
+
+```{r paper-comparison}
+# Statistics of the paper: first 14 columns of the Excel, below the header row
+lab_row <- which(df[[15]] == "label")
+paper   <- as.data.frame(df[(lab_row + 1):nrow(df), 1:15])
+colnames(paper) <- as.character(unlist(df[lab_row, 1:15]))
+paper$p_value     <- as.numeric(paper$p_value)
+paper$p_value_adj <- as.numeric(paper$p_value_adj)
+
+# The rows follow the same order as the columns of X, check it before comparing
+stopifnot(identical(as.character(paper$label), colnames(X)))
+
+cmp <- merge(uni, paper[, c("label", "p_value", "p_value_adj")],
+             by.x = "metabolite", by.y = "label")
+c(spearman_log10p_wilcox_vs_paper = cor(-log10(cmp$p_wilcox), -log10(cmp$p_value),
+                                        method = "spearman"),
+  paper_sig_BH       = sum(cmp$p_value_adj < alpha),
+  ours_sig_BH_wilcox = sum(cmp$padj_wilcox < alpha),
+  in_both            = sum(cmp$p_value_adj < alpha & cmp$padj_wilcox < alpha))
+```
+
+```{r paper-overlap}
+# Metabolites significant in the paper but not in our training set, and vice versa
+only_paper <- cmp$metabolite[cmp$p_value_adj <  alpha & cmp$padj_wilcox >= alpha]
+only_ours  <- cmp$metabolite[cmp$p_value_adj >= alpha & cmp$padj_wilcox <  alpha]
+list(only_in_paper = only_paper, only_in_training = only_ours)
 ```
